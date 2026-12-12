@@ -75,12 +75,16 @@ jobs:
           sudo -u tochi -H /usr/bin/python3 - < t3/setup/verify-smoke.py
           sudo tochi status
           sudo tochi routines
-          for script in rotate-thread routines/rotate-routines watchdog health_watchdog model_failover; do
+          for script in rotate-thread routines/rotate-routines linear_journal model_failover; do
             sudo -Hu tochi /usr/bin/python3 -B "/home/tochi/tg-chief/$script.py" --dry-run
           done
           sudo tochi linear status
           ! sudo systemctl is-active --quiet tochi-bridge.service
           ! sudo systemctl is-active --quiet tochi-notify.service
+      - name: Check polling, notification service, receipts, health and a notifier restart with a fake Bot API
+        run: bash t3/setup/test-services.sh
       - name: Show service state without credentials or URLs
         if: failure()
-        run: sudo systemctl show tochi-t3 -p ActiveState -p SubState -p ExecMainStatus -p NRestarts
+        run: |
+          sudo systemctl show tochi-t3 tochi-bridge tochi-notify tochi-weekly-audit -p Id -p ActiveState -p SubState -p ExecMainStatus -p NRestarts
+          sudo journalctl -u tochi-bridge -u tochi-weekly-audit -n 25 --no-pager

@@ -254,6 +254,27 @@ class BoardSetupTests(unittest.TestCase):
         self.assertFalse(self.cfg.exists())
         self.assertFalse(self.key.exists())
 
+    def test_wrong_disabled_plugin_is_never_enabled(self):
+        self.cli.installed = True
+        self.cli.source = "path:/other"
+        with self.assertRaises(board.BoardError):
+            self.connect()
+        self.assertFalse(self.cli.enabled)
+        self.assertNotIn(("plugin", "enable", "linear"), self.cli.commands)
+
+    def test_partial_prompt_update_restores_config_and_profiles(self):
+        self.connect(engine="t3")
+        originals = {p: p.read_bytes() for p in [*self.t3_profiles, self.t3_key, self.cfg]}
+        write = w.write
+        def fail_second_role(path, value):
+            if path == self.t3_profiles[1] and "режим manage" in value:
+                raise OSError("simulated write error")
+            write(path, value)
+        with patch.object(w, "write", side_effect=fail_second_role), self.assertRaises(OSError):
+            self.connect("manage", engine="t3", key=ROTATED)
+        for path, original in originals.items():
+            self.assertEqual(path.read_bytes(), original)
+
     def test_failed_upgrade_restores_existing_secret(self):
         self.connect()
         original = self.cfg.read_bytes()
