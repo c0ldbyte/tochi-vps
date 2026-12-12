@@ -72,6 +72,17 @@ sudo tochi bb plugin install git:https://github.com/arzner/bb-plugin-i18n.git@52
 
 Голосовые передаются в BB. Для расшифровки настройте выбранный движок в BB, например GigaAM. Для задач Linear понадобится свой доступ. Расширение i18n добавляет локализацию интерфейса. Ни одна из этих интеграций не требуется для текстовой переписки.
 
+В исходной конфигурации BB есть ещё шесть расширений интерфейса. Их можно добавить в свой профиль тем же способом, например `sudo tochi bb plugin install git:https://github.com/VKirill/bb-plugin-project-folders.git@6356ccb138a4f32b605cde0a4cce4939340ed48c`. Ссылки ниже ведут на версии, которые были установлены при подготовке репозитория.
+
+| Расширение | Для чего |
+| --- | --- |
+| [Project Folders](https://github.com/VKirill/bb-plugin-project-folders/tree/6356ccb138a4f32b605cde0a4cce4939340ed48c) | Разложить проекты по папкам |
+| [Project Instructions](https://github.com/Hazihell/bb-plugin-project-instructions/tree/1fdc01b6d6afb88c717a64384288e2b7f2324869) | Задать отдельные инструкции для проекта |
+| [Floating Terminal](https://github.com/vburojevic/bb-plugin-floating-terminal/tree/56990ca383c0219416563769955537917bcb9345) | Работать с терминалом поверх чата |
+| [Attention Sidebar](https://github.com/nosenss/bb-plugin-attention-sidebar/tree/9f75260f02a80e359e11ef94a5268cdee0708b22) | Видеть задачи, требующие внимания |
+| [GenUI](https://github.com/ComicBit/bb-plugin-genui/tree/d8cac8d1781bac336214cc38981aba4a58d9c1c0) | Показывать в BB сгенерированные интерфейсы |
+| [Usage Forecast](https://github.com/ponomr/bb-plugin-usage-forecast/tree/2d31e4264c5dc3924d002cec41a824e42c4ec754) | Оценивать расход лимитов провайдеров |
+
 ## Обновление и остановка
 
 Перед обновлением сохраните защищённую резервную копию домашнего каталога `tochi`. В ней есть токены, история и личные данные. При подключённом поиске сессия Telegram хранится отдельно в `/var/lib/tochi-tg`. Не переносите эту сессию другому человеку.
