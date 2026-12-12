@@ -24,6 +24,11 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/search"
           "$RUNNER_TEMP/search/bin/pip" install -q -r requirements.txt
           "$RUNNER_TEMP/search/bin/python" -m unittest -v test_search
+      - name: T3 bridge, queue, rotation, Linear and history
+        run: |
+          python3 -B -m unittest discover -s t3/runtime
+          node --test t3/runtime/test_socket.mjs
+          python3 -B t3/setup/verify-bridge.py
       - name: BB plugin tests
         run: |
           for dir in bb-plugins/*; do
@@ -43,14 +48,39 @@ jobs:
           sudo tochi status | grep -F 'agent mode: tochi,'
           sudo tochi status | grep -F 'enabled: false'
           sudo tochi routines
+          sudo tochi linear status
           sudo tochi bb kb log --agent tochi --topic smoke --source test 'installation works'
           sudo tochi bb kb search 'installation works' | grep -F 'installation works'
           sudo tochi bb remind add 'smoke' --in 1d
           sudo tochi bb remind list | grep -F 'smoke'
           sudo tochi bb agents show tochi --json | python3 -c 'import json,sys; assert "помощник" in json.load(sys.stdin)["role"]'
-          sudo systemd-analyze verify /etc/systemd/system/tochi{.service,-watchdog.timer,-watchdog.service}
+          sudo systemd-analyze verify /etc/systemd/system/tochi{.service,-watchdog.timer,-watchdog.service,-mail-watch.service,-mail-watch.timer}
       - name: Show test server diagnostics
         if: failure()
         run: |
           sudo journalctl -u tochi -n 35 --no-pager
           sudo tochi bb plugin list || true
+  install-t3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install T3 and bootstrap an empty project without credentials
+        run: |
+          sudo bash install.sh --t3 --smoke-test
+          sudo systemctl is-active tochi-t3.service
+          sudo systemd-analyze verify /etc/systemd/system/tochi-*.{service,timer,path}
+          sudo -u tochi -H /usr/bin/python3 - < t3/setup/verify-smoke.py
+          sudo tochi status
+          sudo tochi routines
+          for script in rotate-thread routines/rotate-routines watchdog health_watchdog model_failover; do
+            sudo -Hu tochi /usr/bin/python3 -B "/home/tochi/tg-chief/$script.py" --dry-run
+          done
+          sudo tochi linear status
+          ! sudo systemctl is-active --quiet tochi-bridge.service
+          ! sudo systemctl is-active --quiet tochi-notify.service
+      - name: Show service state without credentials or URLs
+        if: failure()
+        run: sudo systemctl show tochi-t3 -p ActiveState -p SubState -p ExecMainStatus -p NRestarts

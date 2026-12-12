@@ -1,0 +1,11 @@
+[Unit]
+Description=Tochi T3 queue (timer)
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=tochi-queue.service
+
+[Install]
+WantedBy=timers.target

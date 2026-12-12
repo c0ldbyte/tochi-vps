@@ -1,0 +1,11 @@
+[Unit]
+Description=Tochi T3 linear-journal (timer)
+
+[Timer]
+OnActiveSec=2min
+OnUnitActiveSec=2min
+AccuracySec=5s
+Unit=tochi-linear-journal.service
+
+[Install]
+WantedBy=timers.target

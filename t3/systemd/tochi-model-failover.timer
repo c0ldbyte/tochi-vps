@@ -1,0 +1,11 @@
+[Unit]
+Description=Tochi T3 model-failover (timer)
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=tochi-model-failover.service
+
+[Install]
+WantedBy=timers.target

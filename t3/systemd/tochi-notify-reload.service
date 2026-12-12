@@ -1,0 +1,9 @@
+[Unit]
+Description=Restart the fixed T3 notification service only
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl --no-block try-restart tochi-notify.service
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict

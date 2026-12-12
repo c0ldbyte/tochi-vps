@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""Отправить владельцу сообщение или файл через личного бота.
+
+  tg-send "текст"
+  tg-send --file /путь/к/файлу "подпись"
+  tg-send --photo /путь/к/схеме.png "**Подпись**"
+  tg-send --plain "**буквальный текст**"
+  tg-send --chat <chat_id> --reply <message_id> "текст"
+  tg-send --thread <номер_темы> "текст"   # тема личного чата (режим тем бота); без ключа - общий чат
+  echo "текст" | tg-send -
+  tg-send --dry-run "текст"   # показать, что уйдёт (JSON), ничего не отправляя
+
+Кнопки (личка владельца, отправитель - мастер/рутины/процесс вне T3): последняя строка [[choices: А | Б]] или
+[[confirm: действие]] разбирается так же, как в ответах моста (actions.prepare_answer); нажатие уходит мастеру
+тем же сообщением «нажата кнопка…». Не работает с --plain. Подпись фото с кнопками отправляется отдельным сообщением.
+"""
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import actions  # noqa: E402
+import delivery  # noqa: E402
+import tglib  # noqa: E402
+import tgsend_app  # noqa: E402
+
+
+T3_CGROUP_MARKERS = ('/tochi-t3.service', '/t3code-')
+T3_ENV_MARKERS = (
+    'T3CODE_THREAD_ID',
+    'T3CODE_HOME',
+    'T3CODE_TELEMETRY_ENABLED',
+    'T3CODE_VOICE_TRANSCRIPTION_URL',
+    'ANTIGRAVITY_AGENT',
+    'ANTIGRAVITY_CONVERSATION_ID',
+    'ANTIGRAVITY_TRAJECTORY_ID',
+    'ANTIGRAVITY_HARNESS_PATH',
+    'CLAUDE_AGENT_SDK_VERSION',
+    'CLAUDECODE',
+    'CLAUDE_CODE_ENTRYPOINT',
+    'CODEX_THREAD_ID',
+    'CODEX_SANDBOX',
+)
+T3_ANCESTOR_COMMS = ('agy', 'agy_acp_server.', 'localharness_ex', 'claude', 'codex')
+
+
+def _cgroup_in_t3(cgroup_path='/proc/self/cgroup'):
+    try:
+        group = Path(cgroup_path).read_text(errors='ignore')
+        return any(marker in group for marker in T3_CGROUP_MARKERS)
+    except OSError:
+        return False
+
+
+def _ancestor_t3_info(start_pid=None):
+    """Обходит предков процесса в /proc: возвращает (highest_t3_thread_id, highest_ag_conv_id, has_t3_ancestor).
+    Берём самый верхний (ближайший к T3) предок с переменной, чтобы дочерний shell не мог подменить её через env."""
+    pid = os.getppid() if start_pid is None else start_pid
+    seen = set()
+    t3_thread = ''
+    ag_conv = ''
+    has_ancestor = False
+    for _ in range(32):
+        if pid <= 1 or pid in seen:
+            break
+        seen.add(pid)
+        try:
+            comm = Path(f'/proc/{pid}/comm').read_text(errors='ignore').strip()
+            stat_text = Path(f'/proc/{pid}/stat').read_text(errors='ignore')
+            ppid = int(stat_text.rsplit(')', 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if comm in T3_ANCESTOR_COMMS:
+            has_ancestor = True
+        try:
+            raw = Path(f'/proc/{pid}/environ').read_bytes().split(b'\x00')
+            for item in raw:
+                if item.startswith(b'T3CODE_THREAD_ID='):
+                    val = item.split(b'=', 1)[1].decode('utf-8', 'ignore').strip()
+                    if val:
+                        t3_thread = val
+                elif item.startswith(b'ANTIGRAVITY_CONVERSATION_ID='):
+                    val = item.split(b'=', 1)[1].decode('utf-8', 'ignore').strip()
+                    if val:
+                        ag_conv = val
+        except OSError:
+            pass
+        pid = ppid
+    return t3_thread, ag_conv, has_ancestor
+
+
+def _thread_from_antigravity(conv_id, db_path=None):
+    """Определяет T3 thread_id по ANTIGRAVITY_CONVERSATION_ID через statev2.sqlite (read-only)."""
+    if not conv_id:
+        return ''
+    path = (Path(db_path) if db_path is not None
+            else Path(os.environ.get('T3CODE_HOME') or Path.home() / '.t3') / 'userdata' / 'statev2.sqlite')
+    if not path.is_file():
+        return ''
+    try:
+        conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=2.0)
+        try:
+            row = conn.execute(
+                "SELECT thread_id FROM orchestration_v2_projection_provider_threads "
+                "WHERE provider = 'antigravity' "
+                "AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ? "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (conv_id,),
+            ).fetchone()
+            return row[0] if row and row[0] else ''
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return ''
+
+
+def in_t3_context():
+    """True, если процесс запущен внутри T3 Code / агентного раннера (cgroup, предки или маркеры окружения).
+    Не обходится сбросом T3CODE_THREAD_ID= или env -i."""
+    if _cgroup_in_t3():
+        return True
+    if any(name in os.environ for name in T3_ENV_MARKERS):
+        return True
+    anc_thread, anc_ag, has_ancestor = _ancestor_t3_info()
+    return bool(anc_thread or anc_ag or has_ancestor)
+
+
+def sender_thread():
+    """Тред вызывающего агента (T3CODE_THREAD_ID или ANTIGRAVITY_CONVERSATION_ID -> statev2.sqlite);
+    пусто, если tg-send запущен вне T3 (сервисы, cron, терминал) или тред не удалось опознать."""
+    anc_thread, anc_ag, has_ancestor = _ancestor_t3_info()
+    if anc_thread:
+        return anc_thread
+    if anc_ag:
+        return _thread_from_antigravity(anc_ag)
+    conv_id = os.environ.get('ANTIGRAVITY_CONVERSATION_ID', '').strip()
+    if conv_id:
+        return _thread_from_antigravity(conv_id)
+    if has_ancestor:
+        return ''
+    return os.environ.get('T3CODE_THREAD_ID', '').strip()
+
+
+ROUTINES_STATE = tglib.ROOT / 'routines/routines-state.json'
+
+
+def allowed_threads():
+    """Мастер, явно разрешённые треды и опубликованное поколение рутин."""
+    from rotation_common import routine_routes
+
+    state_path = Path(tglib.CONFIG.get('routines_state_file') or ROUTINES_STATE)
+    try:
+        current, routine_ids = routine_routes(state_path)
+    except (OSError, ValueError, KeyError):
+        return [tglib.CONFIG['master_thread']]
+    allowed = [tglib.CONFIG['master_thread'], *(thread for thread in tglib.CONFIG.get('tg_send_allowed_threads', [])
+                                                if thread not in routine_ids and not thread.startswith('routines:'))]
+    if current:
+        allowed.append(current)
+    return allowed
+
+
+def check_sender(thread, chat, request_id=None):
+    """отправлять через tg-send (в личку владельца и в любые группы) может только
+    мастер (config master_thread), тред рутин (tg_send_allowed_threads / routines-state.json) и
+    процессы вне T3. Внутри T3 пустой T3CODE_THREAD_ID не обходит guard. Флаг tg_send_guard в config.json."""
+    if not tglib.CONFIG.get('tg_send_guard'):
+        return
+    if not thread:
+        if in_t3_context():
+            sys.exit("tg-send: не удалось определить разрешённый тред T3 (пустой T3CODE_THREAD_ID внутри T3 заблокирован). "
+                     f"Отправь отчёт мастеру: t3_thread_send в тред {tglib.CONFIG['master_thread']}.")
+        return
+    allowed = allowed_threads()
+    scheduled = tglib.CONFIG.get('tg_send_scheduled_receipt') or {}
+    report_allowed = (chat == tglib.OWNER_ID and request_id and request_id == scheduled.get('request_id')
+                      and thread == scheduled.get('thread')
+                      and time.time() < scheduled.get('expires_at', 0))
+    if thread not in allowed and not report_allowed:
+        target = "владельцу в личку" if chat == tglib.OWNER_ID else f"в чат {chat}"
+        sys.exit(f"tg-send: исполнителям писать {target} нельзя. Отправь отчёт мастеру: "
+                 f"t3_thread_send в тред {tglib.CONFIG['master_thread']}.")
+
+
+def buttons_allowed(thread, chat):
+    """Кнопки только в личке владельца и только от тех, кому туда можно писать (мастер, рутины, процессы вне T3)."""
+    if chat != tglib.OWNER_ID:
+        return False
+    if thread:
+        return thread in allowed_threads()
+    return not in_t3_context()
+
+
+def with_buttons(text, thread, chat, store=None):
+    """(текст без маркера, reply_markup или None). Без маркера или у неразрешённого отправителя - текст как есть."""
+    if actions.parse_marker(text)[1] is None or not buttons_allowed(thread, chat):
+        return text, None
+    from flow_store import KEY, SOURCE
+    request_id = KEY.get() if store is None else None
+    source = SOURCE.get()
+    source = source if source.get('thread') and source.get('run') else {'thread': 'tg-send', 'run': request_id}
+    if request_id:
+        store = actions.Store()
+        clean, spec = actions.parse_marker(text)
+        previous = store.for_source(source['thread'], source['run'], spec)
+        if previous:
+            if previous['payload'].get('tg_send_markup'):
+                return actions.visible_text(clean, spec, True), previous['payload']['tg_send_markup']
+            token = previous['token']
+            rows = (actions.choice_rows(token, spec['options']) if spec['kind'] == 'choices'
+                    else actions.confirm_rows(token))
+            return actions.visible_text(clean, spec, True), {'inline_keyboard': rows}
+    clean, markup = actions.prepare_answer(text, chat, True, store=store, tts=False)
+    if request_id:
+        token = actions.confirm_token(markup)
+        store.bind_source(token, source)
+        payload = store.get(token)['payload']
+        payload['tg_send_markup'] = markup
+        with store.connect() as db:
+            db.execute('UPDATE actions SET payload=? WHERE token=?', (json.dumps(payload), token))
+    return clean, markup
+
+
+def build_plan(text, markup, chat, reply, plain, thread=None):
+    """План отправки текста. Личка владельца без --plain: один rich message (таблицы, заголовки, списки), как в ответах моста
+    (bridge.rich_single), прежний sendMessage с entities остаётся запасным (_fallback). Иначе - обычный sendMessage."""
+    legacy = [{"method": "sendMessage", "data": data}
+              for data in tglib.text_payloads(chat, text, reply, False if plain else None, markup, thread)]
+    if plain or chat != tglib.OWNER_ID:
+        return legacy
+    import bridge  # те же rich_enabled/rich_single, что у моста: флаг rich_replies и TG_FORMATTED_MESSAGES
+    if not bridge.rich_enabled() or len(text) > bridge.RICH_MAX:
+        return legacy
+    reply_parameters = {"message_id": reply, "allow_sending_without_reply": True} if reply else None
+    return [bridge.rich_single(chat, text, legacy, markup, reply_parameters, thread)]
+
+
+def deliver(plan):
+    return [tglib.deliver_part(part["method"], part["data"]) for part in plan]
+
+
+def receipt(results, chat):
+    """Подтверждение доставки: id сообщений из ответов Bot API. Нет ни одного id - отправка не подтверждена, выходим с ошибкой."""
+    items = results if isinstance(results, list) else [results]
+    ids = [r["message_id"] for r in items if isinstance(r, dict) and r.get("message_id")]
+    if not ids:
+        sys.exit("tg-send: Bot API не вернул message_id, доставка не подтверждена (ничего не повторяй вслепую: "
+                 "проверь flow_outgoing в .private/delivery.sqlite)")
+    return f"ok chat={chat} message_id={','.join(str(i) for i in ids)}"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Отправка в Telegram через личного бота")
+    parser.add_argument("text", nargs="?", default="", help="текст или - для stdin")
+    parser.add_argument("--file", help="путь к файлу")
+    parser.add_argument("--guest-inline-id", help="inline ID гостевого ответа для --file или --photo")
+    parser.add_argument("--photo", help="PNG/JPEG как изображение, не как документ")
+    parser.add_argument("--plain", action="store_true", help="буквальный текст без разметки")
+    parser.add_argument("--chat", type=int, default=None, help="chat_id (по умолчанию личка владельца)")
+    parser.add_argument("--reply", type=int, help="message_id для ответа")
+    parser.add_argument("--thread", type=int, help="номер темы личного чата (message_thread_id из входящего сообщения)")
+    parser.add_argument("--dry-run", action="store_true", help="напечатать тела sendMessage (JSON), ничего не отправляя")
+    parser.add_argument('--source-json', help='проверенный ~/tg-chief/tg-flow source JSON')
+    parser.add_argument('--request-id', help='стабильный idempotency key этой отправки')
+    args = parser.parse_args()
+    if args.guest_inline_id is not None:
+        if tglib.CONFIG.get("allow_guests") is not True:
+            parser.error("Гостевой режим отключён")
+        if not args.guest_inline_id or not (args.file or args.photo) or any(
+                value is not None for value in (args.chat, args.reply, args.thread)):
+            parser.error("--guest-inline-id требует --file или --photo и несовместим с --chat, --reply и --thread")
+    mirror_to_app = args.chat is None and args.reply is None and args.guest_inline_id is None
+    args.chat = tglib.OWNER_ID if args.chat is None else args.chat
+    from flow_store import SOURCE, KEY, SEQUENCE
+    SEQUENCE.set(0)
+    thread = sender_thread()
+    if args.guest_inline_id and tglib.CONFIG.get('tg_send_guard') and thread != tglib.CONFIG['master_thread']:
+        sys.exit("tg-send: вложения в гостевой чат отправляет только мастер.")
+    check_sender(thread, args.chat, args.request_id)
+    SOURCE.set({**(json.loads(Path(args.source_json).read_text()) if args.source_json
+                   else {'origin': 'service' if os.environ.get('TG_SEND_ORIGIN') == 'service' else 'manual_unattributed',
+                         'single_task': False}), 'sender_thread': thread or None})
+    KEY.set(args.request_id)
+
+    if args.file and args.photo:
+        parser.error("выбери --file или --photo")
+
+    text = sys.stdin.read() if args.text == "-" else args.text
+    sender = thread
+    thread = args.thread if args.chat == tglib.OWNER_ID else None  # темы есть только в личке
+    if args.chat not in tglib.allowed_chats():
+        sys.exit(f"tg-send: чат {args.chat} не разрешён (по умолчанию доступна только личная переписка с владельцем)")
+    if not text.strip() and not (args.file or args.photo):
+        sys.exit("tg-send: нечего отправлять")
+
+    if args.dry_run:  # токены кнопок во временной БД, в боевой actions.sqlite ничего не пишется
+        if args.file or args.photo:
+            sys.exit("tg-send: --dry-run только для текста")
+        with tempfile.TemporaryDirectory() as tmp:
+            markup = None
+            if not args.plain:
+                text, markup = with_buttons(text, sender, args.chat, store=actions.Store(Path(tmp) / "actions.sqlite"))
+            print(json.dumps(build_plan(text, markup, args.chat, args.reply, args.plain, thread), ensure_ascii=False, indent=1))
+        return
+
+    markup = None
+    app_request_id = args.request_id or uuid.uuid4().hex
+
+    def finish(results):
+        proof = receipt(results, args.chat)
+        if mirror_to_app and delivery.tochi_app_enabled():
+            tgsend_app.mirror(text, app_request_id, actions.confirm_token(markup),
+                              attachment=str(Path(args.file or args.photo).resolve()) if args.file or args.photo else None)
+        print(proof)
+
+    try:
+        if args.file or args.photo:
+            path = Path(args.file or args.photo)
+            private = [tglib.PRIVATE, Path.home() / ".config", Path.home() / ".ssh",
+                       Path.home() / ".t3", Path.home() / ".bb", Path.home() / ".codex", Path.home() / ".claude"]
+            if path.is_symlink() or any(path.resolve().is_relative_to(d.resolve()) for d in private):
+                sys.exit("tg-send: выбери обычный файл вне каталога настроек")
+            if not path.is_file():
+                sys.exit(f"tg-send: нет файла {path}")
+            if path.stat().st_size > 50 * 1024 * 1024:
+                sys.exit("tg-send: файл больше 50 МБ, Bot API не примет")
+            if args.photo:
+                if path.suffix.lower() not in (".png", ".jpg", ".jpeg"):
+                    sys.exit("tg-send: --photo поддерживает PNG/JPEG; другие файлы отправь через --file")
+                if path.stat().st_size > 10 * 1024 * 1024:
+                    sys.exit("tg-send: фото больше 10 МБ; отправь через --file")
+            if args.guest_inline_id:
+                copy, edited = tglib.send_guest_media(
+                    args.guest_inline_id, path, "photo" if args.photo else "document",
+                    text, formatted=False if args.plain else None)
+                proof = receipt(copy, args.chat)
+                if not edited:
+                    sys.exit(f"tg-send: вложение не дошло в гостевой чат. Копия в личке ({proof}).")
+                print(f"ok guest_inline_id={args.guest_inline_id} ({proof})")
+                return
+            if args.photo:
+                if text and not args.plain and actions.parse_marker(text)[1]:
+                    text, markup = with_buttons(text, sender, args.chat)
+                    sent = [tglib.send_photo(args.chat, path, "", args.reply, thread=thread)]
+                    sent += deliver(build_plan(text, markup, args.chat, args.reply, False, thread))
+                    finish(sent)
+                else:
+                    finish(tglib.send_photo(args.chat, path, text, args.reply, formatted=False if args.plain else None, thread=thread))
+                return
+            if text and not args.plain:
+                # Подпись документа без разметки: файл без подписи, текст следом обычным rich-сообщением.
+                text, markup = with_buttons(text, sender, args.chat)
+                sent = [tglib.send_file(args.chat, path, "", args.reply, thread=thread)]
+                sent += deliver(build_plan(text, markup, args.chat, args.reply, False, thread))
+                finish(sent)
+                return
+            sent = [tglib.send_file(args.chat, path, text[:1000], args.reply, thread=thread)]
+            if len(text) > 1000:
+                sent += tglib.send_text(args.chat, text[1000:], formatted=False if args.plain else None, thread=thread)
+            finish(sent)
+            return
+        else:
+            markup = None
+            if not args.plain:
+                text, markup = with_buttons(text, sender, args.chat)
+            finish(deliver(build_plan(text, markup, args.chat, args.reply, args.plain, thread)))
+            return
+    except tglib.TelegramError as error:
+        sys.exit(f"tg-send: Bot API отказал, сообщение НЕ доставлено: {tglib.redact_token(error)}")
+    except Exception as error:  # сеть, неизвестный результат отправки и пр.: всегда ненулевой код, никакого «ok»
+        sys.exit(f"tg-send: ошибка {type(error).__name__}: {tglib.redact_token(error)}; доставка не подтверждена")
+
+
+if __name__ == "__main__":
+    main()

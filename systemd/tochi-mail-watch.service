@@ -1,0 +1,26 @@
+[Unit]
+Description=Check configured IMAP accounts
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=tochi
+Group=tochi
+WorkingDirectory=/home/tochi
+Environment=HOME=/home/tochi
+Environment=PATH=/home/tochi/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LC_ALL=C.UTF-8
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TG_SEND_ORIGIN=service
+UMask=0077
+ExecStart=/home/tochi/.local/bin/mail-watch
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/home/tochi
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+TimeoutStartSec=240

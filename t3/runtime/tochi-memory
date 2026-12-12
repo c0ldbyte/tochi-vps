@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Локальная память Точи: выгрузки старых тредов «Точи · Telegram» перед ротацией.
+
+База: ~/tg-chief/.private/tochi-memory.sqlite (приватная, 600). Там есть личное, наружу не выносить.
+
+  tochi-memory summary THREAD -          # сводка уходящего Точи (stdin), пишет сам агент
+  tochi-memory dump THREAD               # дословная выгрузка всех сообщений треда
+  tochi-memory retire THREAD             # отметить тред выведенным (делает rotate-thread.py)
+  tochi-memory archived THREAD           # отметить, что тред заархивирован в T3
+  tochi-memory pending-archive           # выведенные, но ещё не заархивированные треды
+  tochi-memory latest-summary [THREAD]   # последняя сводка
+  tochi-memory search "запрос" [--limit N] [--all]  # полнотекстовый поиск по сводкам и сообщениям
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+from memory_context import is_context_noise
+
+ROOT = Path(__file__).resolve().parent
+DB = ROOT / '.private/tochi-memory.sqlite'
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS threads (thread_id TEXT PRIMARY KEY, title TEXT, created_at TEXT,
+    retired_at TEXT, archived_at TEXT, dumped_at TEXT, message_count INTEGER);
+CREATE TABLE IF NOT EXISTS summaries (id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL,
+    created_at TEXT NOT NULL, text TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS messages (thread_id TEXT NOT NULL, seq INTEGER NOT NULL, run_id TEXT,
+    role TEXT, text TEXT, PRIMARY KEY (thread_id, seq));
+CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(kind, thread_id, ref, text,
+    tokenize="unicode61 remove_diacritics 2");
+"""
+
+
+def now():
+    return dt.datetime.now().astimezone().isoformat(timespec='seconds')
+
+
+def connect():
+    os.umask(0o077)
+    DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db = sqlite3.connect(DB)
+    DB.chmod(0o600)
+    db.row_factory = sqlite3.Row
+    db.executescript(SCHEMA)
+    return db
+
+
+def t3_show(thread, messages):
+    t3_bin = json.loads((ROOT / 'config.json').read_text()).get('t3_bin', 't3')
+    out = subprocess.run([t3_bin, 'thread', 'show', '--json', '--messages', str(messages), thread],
+                         capture_output=True, text=True, timeout=300, check=True).stdout
+    return json.loads(out)
+
+
+def ensure_thread(db, thread, info=None):
+    db.execute('INSERT OR IGNORE INTO threads (thread_id) VALUES (?)', (thread,))
+    if info:
+        db.execute('UPDATE threads SET title=?, created_at=? WHERE thread_id=?',
+                   (info.get('title'), info.get('createdAt'), thread))
+
+
+def cmd_summary(db, args):
+    text = (sys.stdin.read() if args.text == '-' else args.text).strip()
+    if not text:
+        sys.exit('пустая сводка')
+    ensure_thread(db, args.thread)
+    cur = db.execute('INSERT INTO summaries (thread_id, created_at, text) VALUES (?,?,?)',
+                     (args.thread, now(), text))
+    db.execute('INSERT INTO search (kind, thread_id, ref, text) VALUES (?,?,?,?)',
+               ('summary', args.thread, str(cur.lastrowid), text))
+    print(f"summary {cur.lastrowid} saved for {args.thread}")
+
+
+def cmd_dump(db, args):
+    data = t3_show(args.thread, 100000)
+    messages = data.get('messages') or []
+    ensure_thread(db, args.thread, data['thread'])
+    db.execute("DELETE FROM messages WHERE thread_id=?", (args.thread,))
+    db.execute("DELETE FROM search WHERE kind='message' AND thread_id=?", (args.thread,))
+    for seq, m in enumerate(messages):
+        db.execute('INSERT INTO messages VALUES (?,?,?,?,?)', (args.thread, seq, m.get('runId'), m.get('role'), m.get('text')))
+        if m.get('text'):
+            db.execute('INSERT INTO search (kind, thread_id, ref, text) VALUES (?,?,?,?)',
+                       ('message', args.thread, m.get('runId') or str(seq), f"{m.get('role')}: {m['text']}"))
+    db.execute('UPDATE threads SET dumped_at=?, message_count=? WHERE thread_id=?', (now(), len(messages), args.thread))
+    print(f"dumped {len(messages)} messages of {args.thread}")
+
+
+def cmd_mark(db, args, column):
+    ensure_thread(db, args.thread)
+    db.execute(f'UPDATE threads SET {column}=? WHERE thread_id=?', (now(), args.thread))
+    print(f"{column} {args.thread}")
+
+
+def cmd_pending_archive(db, args):
+    for row in db.execute('SELECT thread_id, title, retired_at FROM threads '
+                          'WHERE retired_at IS NOT NULL AND archived_at IS NULL ORDER BY retired_at'):
+        print(row['thread_id'], '|', row['title'] or '', '| retired', row['retired_at'])
+
+
+def cmd_latest(db, args):
+    query = 'SELECT thread_id, created_at, text FROM summaries'
+    params = ()
+    if args.thread:
+        query, params = query + ' WHERE thread_id=?', (args.thread,)
+    row = db.execute(query + ' ORDER BY id DESC LIMIT 1', params).fetchone()
+    if row:
+        print(f"[{row['thread_id']} · {row['created_at']}]\n{row['text']}")
+
+
+def cmd_search(db, args):
+    rows = db.execute(
+        "SELECT kind, thread_id, ref, text, snippet(search, 3, '«', '»', ' … ', 40) AS s "
+        "FROM search WHERE search MATCH ? ORDER BY kind DESC, rank, rowid",
+        (args.query,),
+    )
+    seen = set()
+    remaining = args.limit
+    for row in rows:
+        if remaining == 0:
+            break
+        if not args.all:
+            role, body = 'summary', row['text']
+            if row['kind'] == 'message':
+                role, _, body = body.partition(': ')
+            if is_context_noise(role, body):
+                continue
+            key = (role, ' '.join(body.split()))
+            if key in seen:
+                continue
+            seen.add(key)
+        print(f"[{row['kind']} {row['thread_id']} {row['ref']}] {row['s']}")
+        remaining -= 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Локальная память Точи')
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    p = sub.add_parser('summary'); p.add_argument('thread'); p.add_argument('text')
+    for name in ('dump', 'retire', 'archived'):
+        sub.add_parser(name).add_argument('thread')
+    sub.add_parser('pending-archive')
+    sub.add_parser('latest-summary').add_argument('thread', nargs='?')
+    p = sub.add_parser('search'); p.add_argument('query'); p.add_argument('--limit', type=int, default=15)
+    p.add_argument('--all', action='store_true', help='включить служебные сообщения и повторы')
+    args = parser.parse_args()
+
+    with connect() as db:
+        {'summary': cmd_summary, 'dump': cmd_dump, 'pending-archive': cmd_pending_archive,
+         'latest-summary': cmd_latest, 'search': cmd_search,
+         'retire': lambda d, a: cmd_mark(d, a, 'retired_at'),
+         'archived': lambda d, a: cmd_mark(d, a, 'archived_at')}[args.cmd](db, args)
+
+
+if __name__ == '__main__':
+    main()

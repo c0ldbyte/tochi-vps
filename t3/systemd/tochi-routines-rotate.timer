@@ -1,0 +1,11 @@
+[Unit]
+Description=Tochi T3 routines-rotate (timer)
+
+[Timer]
+OnActiveSec=12h
+OnUnitActiveSec=12h
+AccuracySec=5s
+Unit=tochi-routines-rotate.service
+
+[Install]
+WantedBy=timers.target

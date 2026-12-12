@@ -1,0 +1,11 @@
+[Unit]
+Description=Tochi T3 weekly-audit (timer)
+
+[Timer]
+OnActiveSec=7d
+OnUnitActiveSec=7d
+AccuracySec=5s
+Unit=tochi-weekly-audit.service
+
+[Install]
+WantedBy=timers.target

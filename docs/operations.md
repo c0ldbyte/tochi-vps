@@ -1,4 +1,6 @@
-# Управление Точи
+# Управление Точи на BB
+
+Для прежней версии см. [установку T3](recovery.md) и [диагностику](t3-health.md).
 
 Команды ниже выполняются по SSH от администратора. Обёртка `sudo tochi` запускает CLI под пользователем службы с его окружением. У него собственные настройки моделей. Вход в Codex на ноутбуке на VPS не переносится.
 
@@ -6,6 +8,7 @@
 
 ```bash
 sudo tochi status
+sudo tochi linear status
 sudo tochi bb agents list
 sudo tochi bb remind list
 sudo tochi bb budget today
@@ -62,15 +65,14 @@ sudo tochi routines morning off
 
 ## Дополнительные плагины BB
 
-В исходной установке также использовались сторонние расширения. Они работают с правами пользователя BB, поэтому мастер автоматически ставит только необходимый для Точи [Agents 0.9.13](https://github.com/denya/bb-plugin-agents/tree/5d43df05ed6fe7c3032db1ecb4b3b61b0f719ffe). Для остальных можно выбрать нужные команды ниже. BB попросит подтвердить источник. Проверяйте его до установки.
+Из сторонних расширений мастер ставит [Agents 0.9.13](https://github.com/denya/bb-plugin-agents/tree/5d43df05ed6fe7c3032db1ecb4b3b61b0f719ffe) и по выбору [Linear](linear.md). Подключение через `sudo tochi linear` доступно и после установки. Расширения работают с правами пользователя BB. Для остальных можно выбрать нужные команды ниже. BB попросит подтвердить источник. Проверяйте его до установки.
 
 ```bash
 sudo tochi bb plugin install git:https://github.com/AiXenix/bb-plugin-gigaam.git@c7fbc3c98b10c9d6845b32f64e4f685598bcd759
-sudo tochi bb plugin install git:https://github.com/vburojevic/bb-plugin-linear.git@6c32d00d3730faf840866fc620cedadb48aac8f3
 sudo tochi bb plugin install git:https://github.com/arzner/bb-plugin-i18n.git@52388d7263a948d08cdb8b5f8136ee0ef94aa513
 ```
 
-Голосовые передаются в BB. Для расшифровки настройте выбранный движок в BB, например GigaAM. Для задач Linear понадобится свой доступ. Расширение i18n добавляет локализацию интерфейса. Ни одна из этих интеграций не требуется для текстовой переписки.
+Голосовые передаются в BB. Для расшифровки настройте выбранный движок в BB, например GigaAM. Расширение i18n добавляет локализацию интерфейса. Ни одна из этих интеграций не требуется для текстовой переписки.
 
 В исходной конфигурации BB есть ещё шесть расширений интерфейса. Их можно добавить в свой профиль тем же способом, например `sudo tochi bb plugin install git:https://github.com/VKirill/bb-plugin-project-folders.git@6356ccb138a4f32b605cde0a4cce4939340ed48c`. Ссылки ниже ведут на версии, которые были установлены при подготовке репозитория.
 
@@ -96,10 +98,11 @@ git pull --ff-only
 sudo bash install.sh
 ```
 
-Для остановки без удаления данных выполните команды ниже. Поиск отключайте, только если устанавливали его.
+Для остановки без удаления данных выполните команды ниже. Таймер почты и поиск отключайте, только если включали их.
 
 ```bash
 sudo systemctl disable --now tochi-watchdog.timer tochi.service
+sudo systemctl disable --now tochi-mail-watch.timer
 sudo systemctl disable --now tochi-tg.service
 ```
 

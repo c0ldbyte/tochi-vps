@@ -1,0 +1,26 @@
+[Unit]
+Description=Tochi T3 queue
+After=network-online.target tochi-t3.service
+
+[Service]
+Type=oneshot
+User=tochi
+Group=tochi
+WorkingDirectory=/home/tochi/tg-chief
+Environment=HOME=/home/tochi
+Environment=PATH=/home/tochi/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LC_ALL=C.UTF-8
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TG_SEND_ORIGIN=service
+UMask=0077
+ExecStart=/usr/bin/python3 -u /home/tochi/tg-chief/watchdog.py
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/home/tochi
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+TimeoutStartSec=180

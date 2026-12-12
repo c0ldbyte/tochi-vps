@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""tg-stage "читаю код" - короткий этап работы для статус-плашки в личке владельца.
+Ничего не отправляет в Telegram: пишет файл, мост сам подставит строку в плашку «⏳ работаю…».
+tg-stage --clear - убрать этап. Код возврата 0, даже если записать не удалось (этап не должен ломать работу)."""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+import stage  # noqa: E402
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Этап работы для статус-плашки в личке")
+    parser.add_argument("text", nargs="*", help="короткий этап (до 100 символов): «читаю код», «жду делегата»")
+    parser.add_argument("--clear", action="store_true", help="стереть этап")
+    parser.add_argument("--thread", help="тред мастера (по умолчанию master_thread из config.json)")
+    args = parser.parse_args()
+    try:
+        thread = args.thread or json.loads((ROOT / "config.json").read_text())["master_thread"]
+        line = stage.write_stage(thread, "" if args.clear else " ".join(args.text))
+    except (OSError, ValueError, KeyError) as error:
+        print(f"tg-stage: {type(error).__name__}", file=sys.stderr)
+        return 0
+    print(line or "этап снят")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

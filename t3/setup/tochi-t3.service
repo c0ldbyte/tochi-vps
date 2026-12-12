@@ -1,0 +1,40 @@
+[Unit]
+Description=Tochi local T3 Code server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=tochi
+Group=tochi
+WorkingDirectory=/home/tochi
+Environment=HOME=/home/tochi
+Environment=PATH=/home/tochi/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LC_ALL=C.UTF-8
+EnvironmentFile=-/home/tochi/.config/tochi/t3-timezone
+Environment=T3CODE_HOME=/home/tochi/.t3
+Environment=T3CODE_TELEMETRY_ENABLED=false
+Environment=DO_NOT_TRACK=1
+Environment=T3CODE_LAN=false
+Environment=T3CODE_TAILSCALE_SERVE=false
+Environment=T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD=false
+ExecStartPre=/usr/bin/mkdir -p /home/tochi/tochi-workspace
+ExecStart=/home/tochi/.local/bin/t3 serve --host 127.0.0.1 --port 3774 --no-browser --log-level warning /home/tochi/tochi-workspace
+# Foreground T3 writes a temporary pairing URL to stdout. Keep it out of the journal.
+StandardOutput=null
+StandardError=journal
+UMask=0077
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/tochi
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

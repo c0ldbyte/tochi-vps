@@ -32,3 +32,10 @@ mail.json
 profile.json
 token
 owner_id
+.t3/
+tochi-workspace/
+notifications.json
+linear.json
+linear_key
+routines-state.json
+*rotation-attempt.json

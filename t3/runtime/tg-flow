@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Локальный контракт Точи: bind/source/complete/lookup/handoff/status-widget. Не отправляет Widget."""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import linear_api
+from flow_store import digest
+from flow_runtime import Flow
+from flow_cards import Cards
+from flow_status import build_widget, rows
+import tglib
+
+
+# Маршрут ответа исполнителю (bind, source) и чтение полного входа (input); остальное заморожено флагом flow_frozen.
+FLOW_ACTIVE = {'bind', 'source', 'input'}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('operation', choices=['bind', 'source', 'complete', 'lookup', 'handoff', 'status-widget', 'reconcile', 'restore', 'input'])
+    parser.add_argument('--json-file')
+    parser.add_argument('--input-id')
+    parser.add_argument('--task')
+    parser.add_argument('--thread')
+    parser.add_argument('--run')
+    parser.add_argument('--revision', type=int, default=0)
+    parser.add_argument('--project')
+    parser.add_argument('--direction', default='engineering')
+    parser.add_argument('--output')
+    parser.add_argument('--next-step')
+    parser.add_argument('--waiting')
+    parser.add_argument('--continue-prompt')
+    parser.add_argument('--reviewed', action='store_true')
+    args = parser.parse_args()
+    if args.operation in ('bind', 'complete', 'source', 'status-widget') and not linear_api.enabled():
+        print(json.dumps({'skipped': 'Linear disabled'}))
+        return
+    if args.operation in ('bind', 'complete') and not linear_api.enabled(write=True):
+        sys.exit('Linear подключён в режиме read. Запись отключена.')
+    if args.operation not in FLOW_ACTIVE and not tglib.flow_allowed(args.operation):
+        sys.exit(f"tg-flow {args.operation}: заморожено (flow_frozen в config.json). "
+                 f"Работают только: {', '.join(sorted(FLOW_ACTIVE | set(tglib.CONFIG.get('flow_unfrozen', []))))}.")
+    flow = Flow(tglib.CONFIG['master_thread'], tglib.TOKEN.split(':', 1)[0])
+    if args.operation == 'input':
+        result = flow.store.read_input(args.input_id)
+        with flow.store.connect() as db:  # полный reply/пересылка, не вошедшие в промпт (compact_prompt: reply_copy)
+            copy = db.execute('SELECT payload FROM flow_events WHERE identity=?', ('copy:' + args.input_id,)).fetchone()
+        if copy:
+            result = {**(result or {}), 'input_copy': json.loads(copy['payload'])}
+    elif args.operation == 'bind':
+        record = json.loads(Path(args.json_file).read_text())
+        required = {'task', 'goal', 'criteria', 'scope', 'owner_thread', 'project', 'remaining', 'next_step'}
+        if (not required <= record.keys() or record.keys() - required - {'continuation_budget'}
+                or not all(isinstance(record[k], str) and record[k].strip() for k in required - {'remaining'})
+                or not isinstance(record['remaining'], (str, list))
+                or not flow.t3.valid(record['owner_thread'], record['project'])):
+            raise ValueError('invalid binding or missing existing owner')
+        with flow.store.connect() as db:
+            prior = db.execute('SELECT payload FROM flow_events WHERE identity=?', ('binding:' + record['owner_thread'],)).fetchone()
+        if prior and json.loads(prior['payload'])['task'] != record['task']:
+            raise ValueError('worker already bound to another task; no implicit reassignment')
+        record['scope_sha'] = digest(record['scope'])
+        record.setdefault('continuation_budget', 3)
+        saved = flow.linear.change(record['task'], args.revision, lambda _: record)
+        flow.store.event('binding:' + record['owner_thread'], {'task': record['task']})
+        with flow.store.connect() as db:
+            thread_ids = [x['identity'][8:] for x in db.execute("SELECT identity FROM flow_events WHERE identity LIKE 'binding:%'")]
+        from flow_cards import atomic
+        atomic(Path(flow.linear.private) / 'bound-threads.json', json.dumps(thread_ids).encode())
+        result = {'linear_readback': saved}
+    elif args.operation == 'source':
+        result = flow.source(args.task, args.thread, args.run)
+    elif args.operation == 'complete':
+        card = json.loads(Path(args.json_file).read_text())
+        result = flow.complete(card, args.revision, args.next_step, args.waiting,
+                               reviewed=args.reviewed, continue_prompt=args.continue_prompt)
+    elif args.operation == 'lookup':
+        result = Cards().lookup(args.project, args.direction, args.task)
+    elif args.operation == 'restore':
+        result = flow.restore(args.json_file)
+    elif args.operation == 'handoff':
+        result = flow.handoff(args.output)
+    elif args.operation == 'status-widget':
+        result = build_widget(args.output, rows())
+    else:
+        flow.flush_master_events()
+        result = {'pending_events_checked': True}
+    text = json.dumps(result, ensure_ascii=False, indent=2)
+    if args.output and args.operation not in ('status-widget', 'handoff'):
+        from flow_cards import atomic
+        atomic(Path(args.output), text.encode())
+    print(text)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except linear_api.LinearError as error:
+        sys.exit(str(error))
+    except (OSError, KeyError, ValueError, TypeError, LookupError) as error:
+        sys.exit(f'tg-flow: {type(error).__name__}. Проверьте параметры, файл и состояние задачи.')

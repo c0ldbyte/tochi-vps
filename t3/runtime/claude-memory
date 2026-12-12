@@ -1,0 +1,3 @@
+#!/bin/sh
+# Compatibility name. Both commands share this installation's local archive.
+exec "$(dirname "$(realpath "$0")")/tochi-memory" "$@"

@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Poll IMAP in read-only mode. Persist cursors and hashes, never message bodies."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import runpy
+import sqlite3
+import subprocess
+import sys
+import time
+import unicodedata
+from contextlib import closing
+from datetime import datetime
+from email import policy
+from email.parser import BytesParser
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+BIN = Path(__file__).resolve().parent
+mail = SimpleNamespace(**runpy.run_path(str(BIN / "mail-read")))
+HOUR = 3600
+DAY = 24 * HOUR
+MAX_SCAN = 50
+FIELDS = ("FROM SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES LIST-UNSUBSCRIBE "
+          "LIST-ID PRECEDENCE AUTO-SUBMITTED CONTENT-TYPE")
+CREDENTIAL = re.compile(
+    r"\b(?:otp|2fa|password|passcode|verification|security alert|sign[ -]?in|log[ -]?in)\b|"
+    r"(?:login|verification|confirmation|one.time|access|your) code|"
+    r"\bкод\b|парол|безопасност|вход в|\b\d{4,8}\b.{0,15}\bcode\b", re.I)
+ROBOT = re.compile(r"(?:^|[.+_-])(?:no[._-]?reply|do[._-]?not[._-]?reply|newsletter|"
+                   r"notification[s]?|automated|robot|alerts?)(?:$|[.+_-])", re.I)
+NOISE = re.compile(
+    r"unsubscribe|отписаться|промокод|скидк[аи]|автоматическое уведомление|"
+    r"do not reply|не отвечайте на это|boarding pass|order summary|посадочный талон", re.I)
+CLOSERS = {"спасибо", "спасибо большое", "ок", "окей", "хорошо", "принято", "понял", "поняла",
+           "договорились", "thanks", "thank you", "ok", "okay", "got it", "noted", "great"}
+MID = re.compile(r"<[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,160}@[a-zA-Z0-9.-]{1,160}>")
+ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+
+
+def digest(*fields):
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def clean(value, length=110):
+    text = " ".join(str(value).split())
+    text = "".join(c for c in text if not unicodedata.category(c).startswith("C"))
+    text = re.sub(r"https?://\S+|www\.\S+", "[ссылка]", text, flags=re.I)
+    text = re.sub(r"(?<!\d)\d{4,}(?!\d)", "…", text)
+    return text[:length]
+
+
+def matches(address, rules):
+    return address in rules or "@" + address.rsplit("@", 1)[-1] in rules
+
+
+def classify(item, own, rules, our_thread=False):
+    address = item["sender"]
+    local, _, domain = address.rpartition("@")
+    subject = item["subject"]
+    if not local or not domain or address in own or matches(address, rules["exclude"]):
+        return None
+    if item["bounce"] or local in {"mailer-daemon", "postmaster"}:
+        return "bounce"
+    if CREDENTIAL.search(subject):
+        return None
+    if domain == "linkedin.com" or domain.endswith(".linkedin.com"):
+        if local in {"hit-reply", "inmail-hit-reply", "messaging-digest-noreply"} or re.search(
+                r"just messaged you|sent you a message|message replied|\binmail\b|отправил[аи]? вам сообщение",
+                subject, re.I):
+            return "priority"
+        return None
+    if matches(address, rules["priority"]):
+        return "priority"
+    if item["bulk"] or ROBOT.search(local):
+        return None
+    if our_thread:
+        return "priority"
+    if NOISE.search(subject):
+        return None
+    return "ordinary"
+
+
+def body_noise(body):
+    text = re.split(r"(?im)^\s*(?:>|on .{1,300} wrote:|от: |from: |-{2,}\s*(?:original|исходное))", body)[0]
+    if CREDENTIAL.search(text) or NOISE.search(text):
+        return True
+    words = " ".join(re.findall(r"\w+", text.casefold()))
+    return "?" not in text and (words in CLOSERS or (bool(text.strip()) and not words))
+
+
+def configuration():
+    config = Path.home() / ".config/tochi"
+    path = config / "mail-watch.json"
+    cfg = json.loads(path.read_text()) if path.exists() else {}
+    profile = config / "profile.json"
+    tz = json.loads(profile.read_text()).get("tz", "UTC") if profile.exists() else "UTC"
+    result = {"zone": ZoneInfo(cfg.get("timezone", tz))}
+    for key in ("priority", "exclude", "own"):
+        values = cfg.get(key, [])
+        if not isinstance(values, list) or not all(isinstance(v, str) and "@" in v for v in values):
+            raise ValueError(key)
+        result[key] = {v.strip().casefold() for v in values}
+    folders = cfg.get("sent", {})
+    if not isinstance(folders, dict) or not all(
+        ALIAS.fullmatch(k) and isinstance(v, str) and re.fullmatch(r'[A-Za-z0-9 ._&+/,\[\]-]{1,100}', v)
+        for k, v in folders.items()
+    ):
+        raise ValueError("sent")
+    result["sent"] = folders
+    return result
+
+
+def accounts():
+    primary = mail.account_path()
+    if primary.exists():
+        yield "default"
+    for path in sorted((primary.parent / "mail.d").glob("*.json")):
+        if not ALIAS.fullmatch(path.stem) or path.stem == "default":
+            raise ValueError("invalid mailbox alias")
+        yield path.stem
+
+
+def mailbox_epoch(client):
+    # EXAMINE supplies both values. Never approximate the first checkpoint
+    # from unread messages, as an old message may become unread again.
+    result = []
+    for name in ("UIDVALIDITY", "UIDNEXT"):
+        _, data = client.response(name)
+        if not data or not data[0] or not data[0].isdigit() or int(data[0]) < 1:
+            raise ValueError(name)
+        result.append(int(data[0]))
+    return result[0], result[1] - 1
+
+
+def header(client, uid):
+    query = f"(FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS ({FIELDS})]<0.65536>)"
+    rows = mail.checked(client.uid("FETCH", str(uid), query))
+    raw = next((r for r in rows if isinstance(r, tuple)), None)
+    if raw is None:  # expunged between SEARCH and FETCH
+        return None
+    info, data = raw
+    if not data or not isinstance(info, bytes):
+        raise ValueError("empty headers")
+    flags = info.lower()
+    if any(flag in flags for flag in (b"\\seen", b"\\answered", b"\\deleted")):
+        return None
+    received = re.search(rb'INTERNALDATE "([^"]+)"', info, re.I)
+    if not received:
+        raise ValueError("missing internal date")
+    date = parsedate_to_datetime(received[1].decode("ascii").replace("-", " ", 2))
+    message = BytesParser(policy=policy.default).parsebytes(data, headersonly=True)
+    source = message.get("From")
+    if not source or len(source.addresses) != 1:
+        return None
+    addr = source.addresses[0].addr_spec.casefold()
+    return {
+        "uid": uid, "ts": int(date.timestamp()), "sender": addr,
+        "subject": str(message.get("Subject", ""))[:512],
+        "mid": str(message.get("Message-ID", "")).strip(),
+        "parents": MID.findall(str(message.get("In-Reply-To", "")) + " " + str(message.get("References", ""))),
+        "bounce": message.get_content_type() == "multipart/report",
+        "bulk": bool(message.get("List-Id") or message.get("List-Unsubscribe") or
+                     str(message.get("Precedence", "")).lower() in {"bulk", "list", "junk"} or
+                     str(message.get("Auto-Submitted", "no")).lower() != "no"),
+    }
+
+
+def sent_contains(client, folder, field, message_id):
+    if not folder or not MID.fullmatch(message_id):
+        return False
+    mail.checked(client.select(f'"{folder}"', readonly=True))
+    try:
+        data = mail.checked(client.uid("SEARCH", None, "HEADER", field, f'"{message_id}"'))
+        return bool(data and data[0])
+    finally:
+        mail.checked(client.select("INBOX", readonly=True))
+
+
+def tables(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS boxes (
+          id TEXT PRIMARY KEY, epoch INTEGER, cursor INTEGER, last_batch INTEGER,
+          bounce_day TEXT, checked INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+          box TEXT, fingerprint TEXT, uid INTEGER, received INTEGER, kind TEXT,
+          PRIMARY KEY(box, fingerprint)
+        );
+        CREATE INDEX IF NOT EXISTS queue ON messages(box, kind, received);
+    """)
+
+
+def scan(db, client, box, alias, own, rules, now):
+    epoch, end = mailbox_epoch(client)
+    previous = db.execute("SELECT epoch,cursor FROM boxes WHERE id=?", (box,)).fetchone()
+    if not previous or epoch != previous[0]:
+        with db:
+            db.execute("DELETE FROM messages WHERE box=?", (box,))
+            db.execute("INSERT OR REPLACE INTO boxes VALUES(?,?,?,0,'',?)", (box, epoch, end, now))
+        return
+    start = previous[1] + 1
+    if end < start - 1:
+        raise ValueError("invalid UIDNEXT")
+    ids = []
+    if end >= start:
+        data = mail.checked(client.uid("SEARCH", None, "UID", f"{start}:{end}", "UNSEEN", "UNANSWERED", "UNDELETED"))
+        if not data or data[0] is None:
+            raise ValueError("failed search")
+        ids = sorted(int(x) for x in data[0].split() if start <= int(x) <= end)
+    with db:
+        for uid in ids[:MAX_SCAN]:
+            item = header(client, uid)
+            if not item or now - item["ts"] >= 2 * DAY:
+                continue
+            key = digest(item["mid"]) if MID.fullmatch(item["mid"]) else digest(epoch, uid)
+            if db.execute("SELECT 1 FROM messages WHERE box=? AND fingerprint=?", (box, key)).fetchone():
+                continue
+            category = classify(item, own, rules)
+            if category == "ordinary" and any(
+                sent_contains(client, rules["sent"].get(alias), "Message-ID", parent)
+                for parent in item["parents"][-3:]):
+                category = "priority"
+            if category:
+                db.execute("INSERT INTO messages VALUES(?,?,?,?,?)", (box, key, uid, min(now,item["ts"]), category))
+        cursor = ids[MAX_SCAN - 1] if len(ids) > MAX_SCAN else end
+        db.execute("UPDATE boxes SET cursor=?, checked=? WHERE id=?", (cursor, now, box))
+        db.execute("DELETE FROM messages WHERE box=? AND received<?", (box, now - 14 * DAY))
+
+
+def send(key, body):
+    result = subprocess.run([str(BIN / "tg-send"), "--plain", "--request-id", key, "-"],
+                            input=body, text=True, capture_output=True, timeout=50)
+    if result.returncode:
+        raise RuntimeError("delivery failed")
+
+
+def notify(db, client, box, alias, rules, now, kind):
+    epoch, last, bounce_day = db.execute(
+        "SELECT epoch,last_batch,bounce_day FROM boxes WHERE id=?", (box,)).fetchone()
+    local = datetime.fromtimestamp(now, rules["zone"])
+    today = local.date().isoformat()
+    if kind == "ordinary" and last and now < last + 2 * HOUR:
+        return
+    if kind == "bounce" and (local.hour < 9 or bounce_day == today):
+        return
+    delay = 1800 if kind == "ordinary" else 0
+    pending = db.execute(
+        "SELECT uid,received FROM messages WHERE box=? AND kind=? AND received<=? ORDER BY uid LIMIT 50",
+        (box, kind, now - delay)).fetchall()
+    ready, lines, skipped = [], [], []
+    for uid, received in pending:
+        item = header(client, uid)
+        max_age = DAY if kind == "ordinary" else 2 * DAY
+        if item is None or now - received >= max_age or matches(item["sender"], rules["exclude"]):
+            skipped.append(uid)
+            continue
+        if kind == "ordinary":
+            if sent_contains(client, rules["sent"].get(alias), "In-Reply-To", item["mid"]):
+                skipped.append(uid)
+                continue
+            if body_noise(mail.fetch(client, uid, 2000)["body"]):
+                skipped.append(uid)
+                continue
+        ready.append(uid)
+        if len(lines) < 10:
+            if kind == "bounce":
+                lines.append(f"• UID {uid}")
+            else:
+                lines.append(f"• {clean(item['sender'], 70)} · {clean(item['subject']) or '(без темы)'} · UID {uid}")
+    with db:
+        done = "UPDATE messages SET kind='sent' WHERE box=? AND uid=?"
+        db.executemany(done, [(box, uid) for uid in skipped])
+    if not ready:
+        return
+    title = {"priority": "Важные письма", "ordinary": "Письма без ответа", "bounce": "Ошибки доставки"}[kind]
+    if len(ready) > len(lines):
+        lines.append(f"Ещё писем в ящике: {len(ready)-len(lines)}.")
+    message = "\n".join([f"{title} · {alias} · {len(ready)}", *lines])
+    send("mail:" + digest(box, epoch, kind, ready), message)
+    with db:
+        db.executemany(done, [(box, uid) for uid in ready])
+        if kind == "ordinary":
+            db.execute("UPDATE boxes SET last_batch=? WHERE id=?", (now, box))
+        if kind == "bounce":
+            db.execute("UPDATE boxes SET bounce_day=? WHERE id=?", (today, box))
+
+
+def run(db, status=False):
+    rules, failures = configuration(), 0
+    configured = {}
+    for alias in accounts():
+        try:
+            configured[alias] = mail.settings(alias)
+        except Exception:
+            print(f"mail-watch: {alias} — проверьте настройки и права файла.", file=sys.stderr)
+            failures += 1
+    own = rules["own"] | {cfg[2].casefold() for cfg in configured.values()}
+    if not configured and not failures:
+        print("Почтовых ящиков нет.")
+    processed = set()
+    for alias, cfg in configured.items():
+        box = digest(cfg[0].casefold(), cfg[1], cfg[2])
+        if box in processed:
+            continue
+        processed.add(box)
+        try:
+            if status:
+                row = db.execute("SELECT checked FROM boxes WHERE id=?", (box,)).fetchone()
+                checked = datetime.fromtimestamp(row[0], rules["zone"]).isoformat() if row else "ещё не было"
+                count = db.execute("SELECT count(*) FROM messages WHERE box=? AND kind!='sent'", (box,)).fetchone()[0]
+                print(f"{alias} · проверка IMAP: {checked} · в очереди: {count}")
+                continue
+            with mail.inbox(cfg) as client:
+                now = int(time.time())
+                scan(db, client, box, alias, own, rules, now)
+                for kind in ("priority", "ordinary", "bounce"):
+                    notify(db, client, box, alias, rules, now, kind)
+            print(f"mail-watch: {alias} — проверено.")
+        except Exception:
+            failures += 1
+            print(f"mail-watch: {alias} — проверьте IMAP и Telegram. Повтор при следующем запуске.", file=sys.stderr)
+    return 1 if failures else 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Уведомления о новой почте в личный Telegram.")
+    parser.add_argument("--status", action="store_true", help="время проверки и очередь без обращения к сети")
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+    directory = Path.home() / ".local/state/tochi"
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (directory / "mail-watch.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
+            with closing(sqlite3.connect(directory / "mail-watch.sqlite")) as db:
+                tables(db)
+                return run(db, args.status)
+    except Exception:
+        print("mail-watch: проверьте файл правил и доступ к каталогу состояния.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

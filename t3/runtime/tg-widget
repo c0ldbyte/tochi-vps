@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Отправить один HTML/JS-виджет в личку владельца. Обычные сообщения не меняет."""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import tglib
+from widgets import send_widget
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('html', help='локальный HTML без личных данных')
+    parser.add_argument('--caption', required=True, help='совместимая текстовая подпись')
+    parser.add_argument('--run-id', required=True, help='стабильный уникальный ключ отправки')
+    parser.add_argument('--enable-beta', action='store_true')
+    parser.add_argument('--source-json', help='проверенный ~/tg-chief/tg-flow source JSON')
+    parser.add_argument('--request-id', help='стабильный idempotency key этой отправки')
+    args = parser.parse_args()
+    from flow_store import SOURCE, KEY
+    import json
+    SOURCE.set(json.loads(Path(args.source_json).read_text()) if args.source_json else {'origin': 'manual_unattributed', 'single_task': False})
+    KEY.set(args.request_id)
+
+    try:
+        result = send_widget(args.html, args.caption, args.run_id, enabled=args.enable_beta)
+    except (ValueError, OSError, tglib.TelegramError):
+        sys.exit('tg-widget: отправка не подтверждена; проверь журнал run-id перед повтором')
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()

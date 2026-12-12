@@ -9,6 +9,7 @@ import re
 import ssl
 import stat
 import sys
+from contextlib import contextmanager
 from datetime import date, timedelta
 from email import policy
 from email.parser import BytesParser
@@ -25,8 +26,15 @@ class MailError(Exception):
     """Only fixed diagnostic messages may be shown."""
 
 
-def settings():
-    path = Path.home() / ".config/tochi/mail.json"
+def account_path(account="default"):
+    root = Path.home() / ".config/tochi"
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", account):
+        raise MailError("Недопустимое имя ящика.")
+    return root / "mail.json" if account == "default" else root / "mail.d" / f"{account}.json"
+
+
+def settings(account="default"):
+    path = account_path(account)
     meta = path.lstat()
     if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
         raise MailError("Проверьте владельца и права (0600) файла mail.json.")
@@ -102,12 +110,18 @@ def fetch(client, uid, chars=None):
     return result
 
 
-def read(args):
-    host, port, user, password = settings()
+@contextmanager
+def inbox(credentials):
+    host, port, user, password = credentials
     context = ssl.create_default_context()
     with imaplib.IMAP4_SSL(host, port, ssl_context=context, timeout=20) as client:
         checked(client.login(user, password))
         checked(client.select("INBOX", readonly=True))
+        yield client
+
+
+def read(args):
+    with inbox(settings(args.account)) as client:
         if args.check:
             return {"ok": True}
         if args.uid is not None:
@@ -132,6 +146,7 @@ def positive(max_value):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Входящие по IMAP TLS в JSON. Письма остаются непрочитанными.")
+    parser.add_argument("--account", default="default", help="имя ящика из mail.d или default для mail.json")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="проверить вход без загрузки писем")
     mode.add_argument("--uid", type=positive(2**32 - 1), help="показать текст одного письма из INBOX")

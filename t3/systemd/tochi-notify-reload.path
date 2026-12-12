@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh notification stream when T3 changes the main thread
+
+[Path]
+PathChanged=/home/tochi/tg-chief/.private/notify-restart
+Unit=tochi-notify-reload.service
+
+[Install]
+WantedBy=multi-user.target

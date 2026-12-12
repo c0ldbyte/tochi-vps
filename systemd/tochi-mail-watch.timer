@@ -1,0 +1,11 @@
+[Unit]
+Description=Check configured IMAP accounts (timer)
+
+[Timer]
+OnActiveSec=5min
+OnUnitActiveSec=5min
+AccuracySec=5s
+Unit=tochi-mail-watch.service
+
+[Install]
+WantedBy=timers.target
