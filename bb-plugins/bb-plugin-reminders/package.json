@@ -1,0 +1,36 @@
+{
+  "name": "bb-plugin-reminders",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "keywords": [
+    "bb-plugin"
+  ],
+  "engines": {
+    "bb": ">=0.51",
+    "bbPluginSdk": ">=0.6.216"
+  },
+  "bb": {
+    "name": "Reminders",
+    "description": "Time reminders for Точи without an LLM: due text goes to Telegram through tg-send.",
+    "branding": {
+      "icon": "AlarmClock"
+    },
+    "server": "./server.ts"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "cron-parser": "^5.5.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.216",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "better-sqlite3": "^12.0.0",
+    "typescript": "^5.7.0"
+  }
+}

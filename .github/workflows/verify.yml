@@ -1,0 +1,56 @@
+name: Проверка установки
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.13.1
+      - name: Python and Telegram search
+        run: |
+          python3 -m unittest discover -s tests -v
+          cd extras/tg-search
+          python3 -m venv "$RUNNER_TEMP/search"
+          "$RUNNER_TEMP/search/bin/pip" install -q -r requirements.txt
+          "$RUNNER_TEMP/search/bin/python" -m unittest -v test_search
+      - name: BB plugin tests
+        run: |
+          for dir in bb-plugins/*; do
+            (cd "$dir" && npm ci --no-fund --no-audit && npm run typecheck && npm test)
+          done
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install on Ubuntu without any account tokens
+        run: |
+          sudo bash install.sh --smoke-test
+          sudo systemctl is-active tochi.service
+          sudo tochi status | grep -F 'agent mode: tochi,'
+          sudo tochi status | grep -F 'enabled: false'
+          sudo tochi routines
+          sudo tochi bb kb log --agent tochi --topic smoke --source test 'installation works'
+          sudo tochi bb kb search 'installation works' | grep -F 'installation works'
+          sudo tochi bb remind add 'smoke' --in 1d
+          sudo tochi bb remind list | grep -F 'smoke'
+          sudo tochi bb agents show tochi --json | python3 -c 'import json,sys; assert "помощник" in json.load(sys.stdin)["role"]'
+          sudo systemd-analyze verify /etc/systemd/system/tochi{.service,-watchdog.timer,-watchdog.service}
+      - name: Show test server diagnostics
+        if: failure()
+        run: |
+          sudo journalctl -u tochi -n 35 --no-pager
+          sudo tochi bb plugin list || true

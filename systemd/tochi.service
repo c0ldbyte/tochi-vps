@@ -1,0 +1,29 @@
+[Unit]
+Description=Tochi personal assistant on BB
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=tochi
+Group=tochi
+WorkingDirectory=/home/tochi
+Environment=HOME=/home/tochi
+Environment=PATH=/home/tochi/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=BB_TELEMETRY=0
+Environment=LC_ALL=C.UTF-8
+ExecStart=/home/tochi/.local/bin/bb-app start --no-in-app-updates --server-bind-host 127.0.0.1 --server-port 38886 --host-daemon-port 38887
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/tochi
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

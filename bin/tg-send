@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Send text, a document or a photo to the configured owner's private chat."""
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import re
+import secrets
+import sqlite3
+import stat
+import sys
+from contextlib import closing
+from pathlib import Path
+from typing import NamedTuple
+
+
+class SendError(Exception):
+    """Safe to show in a plugin log."""
+
+
+def secret(path):
+    meta = path.lstat()
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
+        raise SendError("Проверьте владельца и права (0600) файлов token и owner_id.")
+    return path.read_text(encoding="utf-8").strip()
+
+
+def chunks(text, limit=4096):
+    # Stay within Telegram's limit even for characters occupying two UTF-16 units.
+    start = units = 0
+    for pos, char in enumerate(text):
+        width = 2 if ord(char) > 0xFFFF else 1
+        if units + width > limit:
+            if text[start:pos].strip():
+                yield text[start:pos]
+            start, units = pos, 0
+        units += width
+    if text[start:].strip():
+        yield text[start:]
+
+
+class Attachment(NamedTuple):
+    field: str
+    filename: str
+    mime: str
+    data: bytes
+
+
+def attachment(path, photo):
+    size_limit = (10 if photo else 50) * 1024**2
+    private = (".config/tochi", "tg-chief/.private", ".ssh", ".codex", ".claude", ".claude.json", "tg-search/.private", ".bb")
+    if not stat.S_ISREG(path.lstat().st_mode) or any(
+        path.resolve().is_relative_to((Path.home() / d).resolve()) for d in private
+    ):
+        raise SendError("Выберите обычный файл вне каталогов с настройками и секретами.")
+    if not 0 < path.stat().st_size <= size_limit:
+        raise SendError("Пустое или слишком большое вложение. Фото до 10 МиБ, документ до 50 МиБ.")
+    with path.open("rb") as source:
+        data = source.read(size_limit + 1)
+    if not 0 < len(data) <= size_limit:
+        raise SendError("Размер файла изменился во время чтения.")
+    filename = re.sub(r'[\x00-\x1f"\\\x7f]', "_", path.name)
+    if not photo:
+        return Attachment("document", filename, "application/octet-stream", data)
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return Attachment("photo", filename, "image/png", data)
+    if data.startswith(b"\xff\xd8\xff"):
+        return Attachment("photo", filename, "image/jpeg", data)
+    raise SendError("Для --photo нужен PNG или JPEG. Другие форматы отправляйте через --file.")
+
+
+def multipart(owner, caption, media):
+    boundary = secrets.token_hex(24)
+    prefix = f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{owner}\r\n'
+    if caption:
+        prefix += f'--{boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n{caption}\r\n'
+    prefix += (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{media.field}"; '
+        f'filename="{media.filename}"\r\nContent-Type: {media.mime}\r\n\r\n'
+    )
+    body = (prefix.encode(), media.data, f"\r\n--{boundary}--\r\n".encode())
+    return body, {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Content-Length": str(sum(map(len, body))),
+    }
+
+
+def send(token, owner, text, media):
+    if media:
+        method = "sendPhoto" if media.field == "photo" else "sendDocument"
+        payload, headers = multipart(owner, text, media)
+    else:
+        method = "sendMessage"
+        payload = json.dumps(
+            {"chat_id": owner, "text": text, "link_preview_options": {"is_disabled": True}},
+            ensure_ascii=False,
+        ).encode()
+        headers = {"Content-Type": "application/json"}
+    # Direct HTTPS, no redirects. Never log the URL (it contains the token).
+    with closing(http.client.HTTPSConnection("api.telegram.org", timeout=60 if media else 15)) as conn:
+        conn.request("POST", f"/bot{token}/{method}", payload, headers)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise SendError(f"Telegram вернул HTTP {response.status}. Доставка не подтверждена.")
+        result = json.loads(response.read(256 * 1024))
+    if result.get("ok") is not True or not result.get("result", {}).get("message_id"):
+        raise SendError("Telegram не подтвердил доставку.")
+
+
+def digest(*values):
+    return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
+
+
+def deliver(directory, text, request_id, media=None):
+    token = secret(directory / "token")
+    owner = secret(directory / "owner_id")
+    if not re.fullmatch(r"[1-9][0-9]*:[A-Za-z0-9_-]+", token) or not re.fullmatch(r"[1-9][0-9]*", owner):
+        raise SendError("Проверьте токен бота и положительный Telegram ID владельца.")
+    if not media and not text.strip():
+        raise SendError("Нужен непустой текст.")
+    if media and len(text.encode("utf-16-le")) > 2 * 1024:
+        raise SendError("Подпись слишком длинная. Сократите её до 1024 единиц UTF-16.")
+    parts = [text] if media else chunks(text)
+    if request_id is None:
+        for part in parts:
+            send(token, int(owner), part, media)
+        return
+    if not request_id.strip():
+        raise SendError("Пустой --request-id.")
+
+    key = digest(token.split(":", 1)[0], owner, request_id)
+    payload = digest(text, media.field, media.filename, hashlib.sha256(media.data).hexdigest()) if media else digest(text)
+    # A retry after a partial failure skips each confirmed part. Keep only
+    # digests and a counter. BEGIN IMMEDIATE serializes concurrent retries.
+    with closing(sqlite3.connect(directory / "receipts.sqlite", timeout=20)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS sent (id TEXT PRIMARY KEY, payload TEXT, parts INTEGER)")
+        for number, part in enumerate(parts, 1):
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT payload, parts FROM sent WHERE id = ?", (key,)).fetchone()
+                if row:
+                    if row[0] != payload:
+                        raise SendError("Этот --request-id уже использован для другого сообщения.")
+                    if row[1] >= number:
+                        continue
+                send(token, int(owner), part, media)
+                db.execute("INSERT OR REPLACE INTO sent VALUES (?, ?, ?)", (key, payload, number))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Отправить текст или вложение в Telegram владельца.")
+    parser.add_argument("--plain", action="store_true", help="буквальный текст (по умолчанию)")
+    parser.add_argument("--request-id", help="уникальный ключ сообщения для повторной попытки")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--photo", type=Path, help="путь к PNG/JPEG до 10 МиБ")
+    group.add_argument("--file", type=Path, help="путь к документу до 50 МиБ")
+    parser.add_argument("--caption", help="подпись к вложению вместо позиционного текста")
+    parser.add_argument("text", nargs="?", help="текст или - для чтения из stdin")
+    args = parser.parse_args(argv)
+    path = args.photo or args.file
+    if args.caption is not None and (not path or args.text is not None):
+        parser.error("--caption указывают только с вложением и без позиционного текста")
+    try:
+        text = sys.stdin.read() if args.text == "-" else (args.text or args.caption or "")
+        media = attachment(path, bool(args.photo)) if path else None
+        deliver(Path.home() / "tg-chief/.private", text, args.request_id, media)
+    except SendError as exc:
+        print(f"tg-send: {exc}", file=sys.stderr)
+        return 1
+    except FileNotFoundError:
+        print("tg-send: не найдено вложение, token или owner_id.", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"tg-send: {type(exc).__name__}. Доставка не подтверждена.", file=sys.stderr)
+        return 1
+    print("ok")
+    return 0
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    sys.exit(main())

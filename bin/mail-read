@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Read an IMAP inbox without marking messages as seen."""
+
+import argparse
+import imaplib
+import json
+import os
+import re
+import ssl
+import stat
+import sys
+from datetime import date, timedelta
+from email import policy
+from email.parser import BytesParser
+from html.parser import HTMLParser
+from pathlib import Path
+
+
+MAX_BODY_BYTES = 1024 * 1024
+HEADERS = "BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)]<0.65536>"
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+
+
+class MailError(Exception):
+    """Only fixed diagnostic messages may be shown."""
+
+
+def settings():
+    path = Path.home() / ".config/tochi/mail.json"
+    meta = path.lstat()
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
+        raise MailError("Проверьте владельца и права (0600) файла mail.json.")
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict) or any(
+        not isinstance(cfg.get(k), str) or not cfg[k].strip() or re.search(r"[\r\n\x00]", cfg[k])
+        for k in ("host", "user", "password")
+    ):
+        raise MailError("В mail.json нужны непустые строки host, user и password.")
+    port = cfg.get("port", 993)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise MailError("Укажите в mail.json числовой port от 1 до 65535.")
+    return cfg["host"], port, cfg["user"], cfg["password"]
+
+
+class TextOnly(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.hidden = 0
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("head", "script", "style"):
+            self.hidden += 1
+        elif tag in ("br", "p", "li", "div", "tr"):
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("head", "script", "style"):
+            self.hidden = max(0, self.hidden - 1)
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def body_text(message):
+    part = message.get_body(preferencelist=("plain", "html"))
+    if part is None:
+        return ""
+    try:
+        text = part.get_content()
+    except LookupError:
+        text = (part.get_payload(decode=True) or b"").decode("utf-8", "replace")
+    if part.get_content_type() == "text/html":
+        parser = TextOnly()
+        parser.feed(text)
+        parser.close()
+        text = "".join(parser.parts)
+    return text.strip()
+
+
+def checked(response):
+    status, data = response
+    if status != "OK":
+        raise MailError("IMAP отклонил запрос.")
+    return data
+
+
+def fetch(client, uid, chars=None):
+    field = HEADERS if chars is None else f"BODY.PEEK[]<0.{MAX_BODY_BYTES}>"
+    data = checked(client.uid("FETCH", str(uid), f"({field})"))
+    raw = next((item[1] for item in data if isinstance(item, tuple)), None)
+    if raw is None:
+        raise MailError("Письмо не найдено. Обновите список UID.")
+    message = BytesParser(policy=policy.default).parsebytes(raw, headersonly=chars is None)
+    result = {"uid": uid}
+    for name in ("date", "from", "to", "subject"):
+        result[name] = " ".join(str(message.get(name, "")).split())[:512]
+    if chars is not None:
+        text = body_text(message)
+        result.update(body=text[:chars], truncated=len(text) > chars or len(raw) >= MAX_BODY_BYTES)
+    return result
+
+
+def read(args):
+    host, port, user, password = settings()
+    context = ssl.create_default_context()
+    with imaplib.IMAP4_SSL(host, port, ssl_context=context, timeout=20) as client:
+        checked(client.login(user, password))
+        checked(client.select("INBOX", readonly=True))
+        if args.check:
+            return {"ok": True}
+        if args.uid is not None:
+            return fetch(client, args.uid, args.chars)
+        start = date.today() - timedelta(days=args.days - 1)
+        since = f"{start.day:02d}-{MONTHS[start.month - 1]}-{start.year}"
+        criteria = ["SINCE", since]
+        if args.unread:
+            criteria.append("UNSEEN")
+        data = checked(client.uid("SEARCH", None, *criteria))
+        ids = (data[0] or b"").split() if data else []
+        return [fetch(client, int(uid)) for uid in reversed(ids[-args.limit:])]
+
+
+def positive(max_value):
+    def parse(text):
+        if not re.fullmatch(r"[0-9]{1,10}", text) or not 1 <= int(text) <= max_value:
+            raise argparse.ArgumentTypeError(f"нужно целое число от 1 до {max_value}")
+        return int(text)
+    return parse
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Входящие по IMAP TLS в JSON. Письма остаются непрочитанными.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="проверить вход без загрузки писем")
+    mode.add_argument("--uid", type=positive(2**32 - 1), help="показать текст одного письма из INBOX")
+    mode.add_argument("--unread", action="store_true", help="только непрочитанные за выбранный период")
+    parser.add_argument("--days", type=positive(365), default=7, help="дней, включая сегодня (7, максимум 365)")
+    parser.add_argument("--limit", type=positive(100), default=10, help="последних писем (10, максимум 100)")
+    parser.add_argument("--chars", type=positive(25000), default=4000, help="символов текста с --uid (4000, максимум 25000)")
+    args = parser.parse_args(argv)
+    try:
+        print(json.dumps(read(args), ensure_ascii=False))
+    except FileNotFoundError:
+        print("mail-read: почта не настроена. Нужен ~/.config/tochi/mail.json.", file=sys.stderr)
+        return 1
+    except MailError as exc:
+        print(f"mail-read: {exc}", file=sys.stderr)
+        return 1
+    except imaplib.IMAP4.error:
+        print("mail-read: ошибка IMAP. Проверьте доступ к INBOX и пароль приложения.", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"mail-read: {type(exc).__name__}. Проверьте настройки и подключение.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

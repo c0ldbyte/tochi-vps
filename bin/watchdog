@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Check Tochi from a systemd timer. Never print CLI output or forward raw errors."""
+
+import fcntl
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+# Use stable identifiers: counters, free space and timestamps vary on every tick.
+PROBLEMS = {
+    "bb": "Не работает служба tochi.service.",
+    "search": "Не работает служба поиска tochi-tg.service.",
+    "status": "Не удалось получить статус плагина Telegram.",
+    "disabled": "Плагин Telegram отключён.",
+    "poll": "Нет успешного опроса Telegram за последние 10 минут.",
+    "outbox": "В очереди Telegram есть сообщения с ошибкой доставки.",
+    "disk": "На диске с домашней папкой осталось мало места.",
+    "disk_check": "Не удалось проверить свободное место.",
+    "sender": "Команда tg-send недоступна.",
+}
+
+
+def run(*args, stdin=None, timeout=10):
+    try:
+        process = subprocess.run(
+            args, input=stdin, encoding="utf-8", errors="replace", timeout=timeout,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        return process.stdout if process.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def telegram_issues(status, now):
+    # Ignore "last error", thread IDs, free-form log lines and their contents.
+    if not status:
+        return {"status"}
+    fields = {}
+    for line in status.splitlines():
+        key, _, value = line.strip().partition(": ")
+        if key in {"enabled", "last poll ok", "outbox"} and key not in fields:
+            fields[key] = value
+    if fields.get("enabled") == "false":
+        return {"disabled"}
+    outbox = re.fullmatch(r"pending [0-9]+, failed ([0-9]+)", fields.get("outbox", ""))
+    if fields.get("enabled") != "true" or "last poll ok" not in fields or not outbox:
+        return {"status"}
+    issues = set() if outbox[1] == "0" else {"outbox"}
+    stamp = fields["last poll ok"]
+    if stamp == "never":
+        issues.add("poll")
+    else:
+        try:
+            when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            if when.tzinfo is None or when.timestamp() > now + 300:
+                issues.add("status")
+            elif now - when.timestamp() > 600:
+                issues.add("poll")
+        except (ValueError, OverflowError, OSError):
+            issues.add("status")
+    return issues
+
+
+def checks(home, now):
+    issues = set()
+    if run("systemctl", "is-active", "--quiet", "tochi.service") is None:
+        issues.add("bb")
+    else:
+        # Use the service account's bb installation, data directory and BB_URL.
+        status = run(home / ".local/bin/bb", "tochi-telegram", "status", timeout=25)
+        issues.update(telegram_issues(status, now))
+    if run("systemctl", "is-enabled", "--quiet", "tochi-tg.service") is not None:
+        if run("systemctl", "is-active", "--quiet", "tochi-tg.service") is None:
+            issues.add("search")
+    sender = home / ".local/bin/tg-send"
+    if not sender.is_file() or not os.access(sender, os.X_OK):
+        issues.add("sender")
+    try:
+        disk = shutil.disk_usage(home)
+        if disk.free < min(5 * 1024**3, disk.total // 10):
+            issues.add("disk")
+    except OSError:
+        issues.add("disk_check")
+    return sorted(issues)
+
+
+def save(path, state):
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as temp:
+        json.dump(state, temp)
+    os.replace(temp.name, path)
+
+
+def notify(home, path, issues, now):
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            state = {}
+    except (FileNotFoundError, ValueError):
+        state = {}
+    # Compare against the last CONFIRMED delivery, not the last attempt.
+    # If Telegram was unreachable for an entire incident, skip the recovery too.
+    delivered = state.get("delivered", [])
+    if issues == delivered:
+        if "pending" in state:
+            save(path, {"delivered": delivered})
+        return True
+    if "sender" in issues:
+        return False
+    if issues != state.get("pending"):
+        state = {"delivered": delivered, "pending": issues,
+                 "id": "watchdog:" + secrets.token_hex(16)}
+    if now < state.get("retry", 0):
+        return False
+    # Persist the stable receipt key before sending. Retry after 10, 20, 40, 60 min.
+    state["delay"] = min(3600, state.get("delay", 300) * 2)
+    state["retry"] = now + state["delay"]
+    save(path, state)
+    message = "Tochi снова работает." if not issues else "Проверка Tochi\n" + "\n".join(
+        "• " + PROBLEMS[issue] for issue in issues
+    )
+    result = run(home / ".local/bin/tg-send", "--plain", "--request-id", state["id"], "-",
+                 stdin=message, timeout=40)
+    if result is None:
+        return False
+    save(path, {"delivered": issues})
+    return True
+
+
+def main():
+    home = Path.home()
+    directory = home / ".local/state/tochi"
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (directory / "watchdog.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
+            now = int(time.time())
+            issues = checks(home, now)
+            confirmed = notify(home, directory / "watchdog.json", issues, now)
+            summary = " ".join(issues) or "ok"
+            print(summary if confirmed else summary + " (delivery pending)")
+            return 0
+    except (OSError, ValueError, TypeError, KeyError):
+        print("watchdog: проверьте доступ к каталогу состояния и файл watchdog.json", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    sys.exit(main())

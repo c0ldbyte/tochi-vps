@@ -1,0 +1,31 @@
+[Unit]
+Description=Tochi personal Telegram search
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tochi-tg
+Group=tochi
+RuntimeDirectory=tochi-tg
+RuntimeDirectoryMode=0750
+WorkingDirectory=/opt/tochi-tg
+ExecStart=/opt/tochi-tg/venv/bin/python -IB daemon.py
+Restart=on-failure
+RestartSec=20
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

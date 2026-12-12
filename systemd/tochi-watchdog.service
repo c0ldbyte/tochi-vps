@@ -1,0 +1,19 @@
+[Unit]
+Description=Check Tochi and notify owner on state change
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=tochi
+Group=tochi
+WorkingDirectory=/home/tochi
+Environment=HOME=/home/tochi
+Environment=PATH=/home/tochi/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=BB_TELEMETRY=0
+ExecStart=/home/tochi/.local/bin/watchdog
+TimeoutStartSec=150
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/tochi

@@ -1,0 +1,33 @@
+{
+  "name": "bb-plugin-kb-memory",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "keywords": [
+    "bb-plugin"
+  ],
+  "engines": {
+    "bb": ">=0.51",
+    "bbPluginSdk": ">=0.6.216"
+  },
+  "bb": {
+    "name": "KB Memory",
+    "description": "Shared knowledge base ~/kb for agents: line search and append-only notes, without reading whole files.",
+    "branding": {
+      "icon": "BookOpen"
+    },
+    "server": "./server.ts"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.216",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [[ $EUID != 0 ]]; then echo 'Запустите sudo tochi <команда>' >&2; exit 1; fi
+cd /home/tochi
+exec runuser -u tochi -- env -i HOME=/home/tochi USER=tochi LOGNAME=tochi \
+    PATH="/home/tochi/.local/bin:$PATH" TERM="${TERM:-xterm}" LC_ALL=C.UTF-8 BB_TELEMETRY=0 \
+    python3 -B /home/tochi/tochi-vps/setup/wizard.py "$@"

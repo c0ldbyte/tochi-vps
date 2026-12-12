@@ -1,0 +1,32 @@
+{
+  "name": "bb-plugin-token-budget",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "keywords": [
+    "bb-plugin"
+  ],
+  "engines": {
+    "bb": ">=0.51",
+    "bbPluginSdk": ">=0.6.216"
+  },
+  "bb": {
+    "name": "Token Budget",
+    "description": "Daily token totals of the Agents plugin per agent, with a Telegram warning over the limit.",
+    "branding": {
+      "icon": "Gauge"
+    },
+    "server": "./server.ts"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.216",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "better-sqlite3": "^12.0.0",
+    "typescript": "^5.7.0"
+  }
+}
