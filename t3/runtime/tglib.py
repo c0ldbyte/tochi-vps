@@ -88,9 +88,12 @@ RECEIPT_METHODS = {'sendMessage', 'editMessageText', 'editMessageCaption', 'edit
 
 def _request(method, data=None, files=None, timeout=30, api_base=None):
     send = lambda: _raw_request(method, data, files, timeout, api_base)
-    if not CONFIG.get('flow_enabled') or method not in RECEIPT_METHODS:
+    if method not in RECEIPT_METHODS:
         return send()
-    from flow_store import FlowStore, ReceiptUnknown, KEY, SEQUENCE
+    from flow_store import FlowStore, ReceiptUnknown, KEY, SEQUENCE, SOURCE
+    # CLI receipts and request IDs remain useful without Linear reply routing.
+    if not CONFIG.get('flow_enabled') and 'sender_thread' not in SOURCE.get():
+        return send()
     try:
         part = SEQUENCE.get() + 1
         SEQUENCE.set(part)

@@ -66,13 +66,17 @@ DELIVERY_DB = PRIVATE / 'delivery.sqlite'
 TG_SEND_PLAIN = re.compile(r"""(?:^|[;&|\n(]\s*)(?:(?:\S*/)?(?:bash|sh|zsh)\s+-l?c\s+['"]\s*)?(?:\S*/)?tg-send(?=\s|$)(?!\s+(?:--help|-h)\b)""", re.M)
 
 
-def delivery_rows(query, args=(), path=None):
+def delivery_rows(query, args=(), path=None, *, table='deliveries'):
     """Строки базы доставки моста, только чтение. Базы нет - пусто."""
     path = Path(path or DELIVERY_DB)
     if not path.exists():
         return []
     db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=5)
     try:
+        # Outbox and tg-send share a database, but create their own tables
+        # lazily. Either side may be first on a new installation.
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone():
+            return []
         return db.execute(query, args).fetchall()
     finally:
         db.close()
@@ -132,7 +136,7 @@ def tg_send_receipts(since=0, path=None, extra=()):
     masters = master_senders() | set(extra)
     found = []
     for source, result, updated in delivery_rows(
-            "SELECT source, result, updated FROM flow_outgoing WHERE state='sent' AND CAST(updated AS REAL) >= ?", (since,), path):
+            "SELECT source, result, updated FROM flow_outgoing WHERE state='sent' AND CAST(updated AS REAL) >= ?", (since,), path, table="flow_outgoing"):
         try:
             origin = json.loads(source)
             if 'sender_thread' not in origin or origin.get('origin') == 'service':   # ключ ставит только tg-send

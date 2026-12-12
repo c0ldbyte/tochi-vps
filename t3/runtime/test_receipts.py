@@ -73,6 +73,24 @@ class DeliveryBaseTests(unittest.TestCase):
         db.commit()
         db.close()
 
+    def test_fresh_inbox_without_optional_outgoing_table(self):
+        owner = Path(self.tmp.name) / 'owner_id'
+        owner.write_text(str(OWNER))
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TABLE flow_outgoing")
+        db.close()
+        with patch.object(common, 'PRIVATE', Path(self.tmp.name)):
+            self.assertEqual(common.tg_send_stamps(path=self.path), [])
+            self.assertIn('sent', common.delivered_runs(path=self.path))
+
+    def test_send_before_first_notification(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TABLE deliveries")
+        db.close()
+        self.assertEqual(common.delivered_runs(path=self.path), set())
+        with self.assertRaises(sqlite3.OperationalError):
+            common.delivery_rows("SELECT invalid_column FROM flow_outgoing", path=self.path, table="flow_outgoing")
+
     def test_delivered_runs_accepts_fallback_and_manual(self):
         self.assertEqual(common.delivered_runs(path=self.path), {'sent', 'fallback', 'manual'})
         self.assertEqual(common.delivered_runs(['manual', 'ack', 'nope'], self.path), {'manual'})

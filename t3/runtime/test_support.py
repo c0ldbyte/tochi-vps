@@ -49,7 +49,10 @@ import seen
 actions.DB_PATH = PRIVATE / 'actions.sqlite'
 seen.DB_PATH = PRIVATE / 'seen.sqlite'
 delivery.Outbox.__init__.__defaults__ = (PRIVATE / 'delivery.sqlite',)
+import flow_store
+flow_store.FlowStore.__init__.__defaults__ = (PRIVATE / 'delivery.sqlite',)
 import rotation_common
+rotation_common.DELIVERY_DB = PRIVATE / 'delivery.sqlite'
 rotation_common.T3_DB = PRIVATE / 'statev2.sqlite'
 # A real, empty queue projection for delivery tests. Production T3 is never queried.
 with closing(sqlite3.connect(rotation_common.T3_DB)) as db:

@@ -16,6 +16,22 @@ loader.exec_module(tgsend)
 CONFIG = {'tg_send_guard': True, 'master_thread': 'mcp:master', 'tg_send_allowed_threads': ['mcp:routines']}
 
 
+class ReceiptTests(unittest.TestCase):
+    def test_same_request_is_reused_without_flow_routing(self):
+        import flow_store
+        with tempfile.TemporaryDirectory() as tmp:
+            store = flow_store.FlowStore(Path(tmp) / "delivery.sqlite")
+            response = {"ok": True, "result": {"message_id": 4, "chat": {"id": 1}}}
+            with patch.dict(tglib.CONFIG, {"flow_enabled": False}), patch.object(
+                    flow_store, "FlowStore", return_value=store), patch.object(
+                    tglib, "_raw_request", return_value=response) as send:
+                for _ in range(2):
+                    with flow_store.provenance({"sender_thread": None}, "mail-check"):
+                        result = tglib._request("sendMessage", {"chat_id": 1, "text": "test"})
+                        self.assertEqual(result, response)
+                self.assertEqual(send.call_count, 1)
+
+
 class SenderGuardTests(unittest.TestCase):
     def check(self, thread, chat=None, config=CONFIG, in_t3=False):
         with patch.dict(tglib.CONFIG, config, clear=False), \
@@ -217,9 +233,12 @@ class SendHarness:
 
     def run_send(self, api, argv=('-',), text=BUG_TEXT, rich=False):
         import io
+        import flow_store
         from contextlib import redirect_stdout, redirect_stderr
         out, err = io.StringIO(), io.StringIO()
-        with tempfile.TemporaryDirectory() as tmp, patch.object(actions, 'DB_PATH', Path(tmp) / 'a.sqlite'), \
+        with tempfile.TemporaryDirectory() as tmp, flow_store.provenance(), \
+             patch.object(flow_store, 'FlowStore', return_value=flow_store.FlowStore(Path(tmp) / 'receipt.sqlite')), \
+             patch.object(actions, 'DB_PATH', Path(tmp) / 'a.sqlite'), \
              patch.dict(tglib.CONFIG, {**MASTER, 'rich_replies': rich}, clear=False), \
              patch.object(tgsend, '_ancestor_t3_info', return_value=('', '', False)), \
              patch.dict('os.environ', {'T3CODE_THREAD_ID': 'mcp:master', 'ANTIGRAVITY_CONVERSATION_ID': ''}), \
@@ -409,8 +428,11 @@ class AppMirrorTests(SendHarness, unittest.TestCase):
 
     def test_app_failure_keeps_telegram_receipt(self):
         import io
+        import flow_store
         from contextlib import redirect_stdout, redirect_stderr
-        with tempfile.TemporaryDirectory() as tmp, patch.object(actions, 'DB_PATH', Path(tmp) / 'a.sqlite'), \
+        with tempfile.TemporaryDirectory() as tmp, flow_store.provenance(), \
+             patch.object(flow_store, 'FlowStore', return_value=flow_store.FlowStore(Path(tmp) / 'receipt.sqlite')), \
+             patch.object(actions, 'DB_PATH', Path(tmp) / 'a.sqlite'), \
              patch.dict(tglib.CONFIG, {**MASTER, 'rich_replies': False, 'tochi_app_enabled': True}), \
              patch.object(tgsend, '_ancestor_t3_info', return_value=('', '', False)), \
              patch.dict('os.environ', {'T3CODE_THREAD_ID': 'mcp:master', 'ANTIGRAVITY_CONVERSATION_ID': ''}), \
